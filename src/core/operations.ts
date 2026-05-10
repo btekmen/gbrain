@@ -5,9 +5,12 @@
 
 import type { BrainEngine } from './engine.ts';
 import type { GBrainConfig } from './config.ts';
+import type { EpisodeKind, JobKind, JobStatus, AliasKind } from './types.ts';
 import { importFromContent } from './import-file.ts';
 import { hybridSearch } from './search/hybrid.ts';
 import { expandQuery } from './search/expansion.ts';
+import { recordEpisode as recordEpisodeFn, recall as recallFn } from './episodic.ts';
+import { resolveEntity as resolveEntityFn } from './resolve.ts';
 import * as db from './db.ts';
 
 // --- Types ---
@@ -611,6 +614,260 @@ const file_url: Operation = {
   },
 };
 
+// --- v0.5: Episodes (first-person memory) ---
+
+const record_episode: Operation = {
+  name: 'record_episode',
+  description: 'Record a first-person memory (observation/decision/message/action). Embedded by default for vector recall.',
+  params: {
+    kind: { type: 'string', required: true, enum: ['observation', 'decision', 'message', 'action'], description: 'Episode kind' },
+    actor: { type: 'string', required: true, description: 'Who/what produced it (e.g. "user", "agent", "claude-code")' },
+    content: { type: 'string', required: true, description: 'The memory text' },
+    occurred_at: { type: 'string', description: 'ISO timestamp (defaults to now)' },
+    related_slugs: { type: 'array', description: 'Page slugs this episode is about', items: { type: 'string' } },
+    metadata: { type: 'object', description: 'Arbitrary metadata' },
+    source_ref: { type: 'string', description: 'External reference (conversation id, ingest log id, etc.)' },
+    embed: { type: 'boolean', description: 'Embed content for vector recall (default true)' },
+  },
+  mutating: true,
+  handler: async (ctx, p) => {
+    if (ctx.dryRun) return { dry_run: true, action: 'record_episode', kind: p.kind };
+    const ep = await recordEpisodeFn(
+      ctx.engine,
+      {
+        kind: p.kind as EpisodeKind,
+        actor: p.actor as string,
+        content: p.content as string,
+        occurred_at: p.occurred_at as string | undefined,
+        related_slugs: (p.related_slugs as string[]) || [],
+        metadata: (p.metadata as Record<string, unknown>) || {},
+        source_ref: p.source_ref as string | undefined,
+      },
+      { embed: p.embed !== false },
+    );
+    return { id: ep.id, kind: ep.kind, occurred_at: ep.occurred_at, related_slugs: ep.related_slugs };
+  },
+  cliHints: { name: 'remember', positional: ['kind', 'actor'], stdin: 'content' },
+};
+
+const recall_op: Operation = {
+  name: 'recall',
+  description: 'Recall episodes by query/time-window/related page. Vector-search if query is provided, else recency-ordered.',
+  params: {
+    query: { type: 'string', description: 'Free-text query (embedded for vector search)' },
+    related_slug: { type: 'string', description: 'Filter to episodes attached to this page' },
+    kind: { type: 'string', description: 'Filter by episode kind' },
+    actor: { type: 'string', description: 'Filter by actor' },
+    after: { type: 'string', description: 'ISO timestamp lower bound' },
+    before: { type: 'string', description: 'ISO timestamp upper bound' },
+    limit: { type: 'number', description: 'Max results (default 20)' },
+  },
+  handler: async (ctx, p) => {
+    return recallFn(ctx.engine, {
+      query: p.query as string | undefined,
+      related_slug: p.related_slug as string | undefined,
+      kind: p.kind as EpisodeKind | undefined,
+      actor: p.actor as string | undefined,
+      after: p.after as string | undefined,
+      before: p.before as string | undefined,
+      limit: (p.limit as number) || 20,
+    });
+  },
+  cliHints: { name: 'recall', positional: ['query'] },
+};
+
+const get_episode: Operation = {
+  name: 'get_episode',
+  description: 'Read a single episode by id',
+  params: {
+    id: { type: 'number', required: true },
+  },
+  handler: async (ctx, p) => {
+    const ep = await ctx.engine.getEpisode(p.id as number);
+    if (!ep) throw new OperationError('page_not_found', `Episode not found: ${p.id}`);
+    return ep;
+  },
+};
+
+const get_episodes_for_page: Operation = {
+  name: 'get_episodes_for_page',
+  description: 'List episodes attached to a page (recency-ordered)',
+  params: {
+    slug: { type: 'string', required: true },
+    limit: { type: 'number', description: 'Max results (default 50)' },
+  },
+  handler: async (ctx, p) => {
+    return ctx.engine.getEpisodesForPage(p.slug as string, (p.limit as number) || 50);
+  },
+};
+
+// --- v0.5: Entity resolution & aliases ---
+
+const add_alias: Operation = {
+  name: 'add_alias',
+  description: 'Attach an alias (name/email/handle/url/external_id) to a page',
+  params: {
+    slug: { type: 'string', required: true },
+    alias: { type: 'string', required: true },
+    alias_kind: { type: 'string', enum: ['name', 'email', 'handle', 'url', 'external_id'], description: 'default: name' },
+    source: { type: 'string', description: 'Which system asserted it' },
+    confidence: { type: 'number', description: '0..1, default 1.0' },
+  },
+  mutating: true,
+  handler: async (ctx, p) => {
+    if (ctx.dryRun) return { dry_run: true, action: 'add_alias', slug: p.slug, alias: p.alias };
+    await ctx.engine.addAlias(p.slug as string, {
+      alias: p.alias as string,
+      alias_kind: p.alias_kind as AliasKind | undefined,
+      source: p.source as string | undefined,
+      confidence: p.confidence as number | undefined,
+    });
+    return { status: 'ok' };
+  },
+  cliHints: { name: 'alias', positional: ['slug', 'alias'] },
+};
+
+const remove_alias: Operation = {
+  name: 'remove_alias',
+  description: 'Remove an alias',
+  params: {
+    alias: { type: 'string', required: true },
+    alias_kind: { type: 'string', description: 'Filter by kind (optional)' },
+  },
+  mutating: true,
+  handler: async (ctx, p) => {
+    if (ctx.dryRun) return { dry_run: true, action: 'remove_alias', alias: p.alias };
+    await ctx.engine.removeAlias(p.alias as string, p.alias_kind as string | undefined);
+    return { status: 'ok' };
+  },
+};
+
+const get_aliases: Operation = {
+  name: 'get_aliases',
+  description: 'List aliases for a page',
+  params: {
+    slug: { type: 'string', required: true },
+  },
+  handler: async (ctx, p) => {
+    return ctx.engine.getAliases(p.slug as string);
+  },
+};
+
+const resolve_entity: Operation = {
+  name: 'resolve_entity',
+  description: 'Resolve a name/email/handle to a canonical page slug. Returns match type + candidates if ambiguous.',
+  params: {
+    query: { type: 'string', required: true },
+    kind: { type: 'string', description: 'Restrict to alias_kind (name/email/handle/url/external_id)' },
+  },
+  handler: async (ctx, p) => {
+    return resolveEntityFn(ctx.engine, p.query as string, p.kind as string | undefined);
+  },
+  cliHints: { name: 'resolve', positional: ['query'] },
+};
+
+const merge_pages: Operation = {
+  name: 'merge_pages',
+  description: 'Merge source page into target. Moves chunks/links/tags/timeline/episodes/raw_data/files/versions; records source slug+title as aliases of target; deletes source.',
+  params: {
+    source: { type: 'string', required: true, description: 'Source slug (will be deleted)' },
+    target: { type: 'string', required: true, description: 'Target slug (kept)' },
+  },
+  mutating: true,
+  handler: async (ctx, p) => {
+    if (ctx.dryRun) return { dry_run: true, action: 'merge_pages', source: p.source, target: p.target };
+    return ctx.engine.mergePages(p.source as string, p.target as string);
+  },
+  cliHints: { name: 'merge', positional: ['source', 'target'] },
+};
+
+// --- v0.5: File derivations ---
+
+const add_file_derivation: Operation = {
+  name: 'add_file_derivation',
+  description: 'Attach extracted text/transcript/caption/layout/summary to a file',
+  params: {
+    file_id: { type: 'number', required: true },
+    kind: { type: 'string', required: true, enum: ['ocr', 'transcript', 'caption', 'layout', 'summary'] },
+    model: { type: 'string', required: true, description: 'Producing model (e.g. whisper-1, gpt-4o-mini)' },
+    content: { type: 'string', required: true },
+    metadata: { type: 'object' },
+  },
+  mutating: true,
+  handler: async (ctx, p) => {
+    if (ctx.dryRun) return { dry_run: true, action: 'add_file_derivation', file_id: p.file_id };
+    return ctx.engine.addFileDerivation(p.file_id as number, {
+      kind: p.kind as 'ocr' | 'transcript' | 'caption' | 'layout' | 'summary',
+      model: p.model as string,
+      content: p.content as string,
+      metadata: (p.metadata as Record<string, unknown>) || {},
+    });
+  },
+};
+
+const get_file_derivations: Operation = {
+  name: 'get_file_derivations',
+  description: 'List derivations for a file',
+  params: {
+    file_id: { type: 'number', required: true },
+  },
+  handler: async (ctx, p) => {
+    return ctx.engine.getFileDerivations(p.file_id as number);
+  },
+};
+
+// --- v0.5: Job queue (table only in 0.5.0; runner ships in 0.5.3) ---
+
+const enqueue_job: Operation = {
+  name: 'enqueue_job',
+  description: 'Schedule an autonomy task (auto_tag/summarize/suggest_links/derive_file). Runner is 0.5.3.',
+  params: {
+    kind: { type: 'string', required: true, enum: ['auto_tag', 'summarize', 'suggest_links', 'derive_file'] },
+    payload: { type: 'object', description: 'Task-specific payload' },
+    scheduled_at: { type: 'string', description: 'ISO timestamp (defaults to now)' },
+  },
+  mutating: true,
+  handler: async (ctx, p) => {
+    if (ctx.dryRun) return { dry_run: true, action: 'enqueue_job', kind: p.kind };
+    const job = await ctx.engine.enqueueJob({
+      kind: p.kind as JobKind,
+      payload: (p.payload as Record<string, unknown>) || {},
+      scheduled_at: p.scheduled_at as string | undefined,
+    });
+    return { id: job.id, kind: job.kind, status: job.status, scheduled_at: job.scheduled_at };
+  },
+};
+
+const list_jobs: Operation = {
+  name: 'list_jobs',
+  description: 'List jobs in the queue',
+  params: {
+    status: { type: 'string', description: 'Filter by status', enum: ['pending', 'running', 'done', 'failed'] },
+    kind: { type: 'string', description: 'Filter by kind' },
+    limit: { type: 'number', description: 'Max results (default 50)' },
+  },
+  handler: async (ctx, p) => {
+    return ctx.engine.listJobs({
+      status: p.status as JobStatus | undefined,
+      kind: p.kind as JobKind | undefined,
+      limit: (p.limit as number) || 50,
+    });
+  },
+};
+
+const get_job: Operation = {
+  name: 'get_job',
+  description: 'Get a single job by id',
+  params: {
+    id: { type: 'number', required: true },
+  },
+  handler: async (ctx, p) => {
+    const job = await ctx.engine.getJob(p.id as number);
+    if (!job) throw new OperationError('page_not_found', `Job not found: ${p.id}`);
+    return job;
+  },
+};
+
 // --- Exports ---
 
 export const operations: Operation[] = [
@@ -636,6 +893,14 @@ export const operations: Operation[] = [
   log_ingest, get_ingest_log,
   // Files
   file_list, file_upload, file_url,
+  // v0.5: Episodes
+  record_episode, recall_op, get_episode, get_episodes_for_page,
+  // v0.5: Entity resolution & aliases
+  add_alias, remove_alias, get_aliases, resolve_entity, merge_pages,
+  // v0.5: File derivations
+  add_file_derivation, get_file_derivations,
+  // v0.5: Jobs
+  enqueue_job, list_jobs, get_job,
 ];
 
 export const operationsByName = Object.fromEntries(

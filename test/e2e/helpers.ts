@@ -42,7 +42,12 @@ const ALL_TABLES = [
   'timeline_entries',
   'page_versions',
   'ingest_log',
+  'file_derivations',
   'files',
+  'episode_pages',
+  'episodes',
+  'entity_aliases',
+  'jobs',
   'pages',       // last because of foreign keys
   'config',
 ];

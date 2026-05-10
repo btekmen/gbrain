@@ -1,7 +1,7 @@
 {
   "name": "gbrain",
-  "version": "0.4.1",
-  "description": "Personal knowledge brain with Postgres + pgvector hybrid search",
+  "version": "0.5.0",
+  "description": "Personal knowledge brain with Postgres + pgvector hybrid search and episodic memory",
   "family": "bundle-plugin",
   "configSchema": {
     "database_url": {
@@ -30,7 +30,8 @@
     "skills/enrich",
     "skills/briefing",
     "skills/migrate",
-    "skills/setup"
+    "skills/setup",
+    "skills/remember"
   ],
   "openclaw": {
     "compat": {

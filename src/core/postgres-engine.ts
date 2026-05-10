@@ -15,6 +15,10 @@ import type {
   BrainStats, BrainHealth,
   IngestLogEntry, IngestLogInput,
   EngineConfig,
+  Episode, EpisodeInput, EpisodeKind, RecallOpts,
+  EntityAlias, AliasInput, AliasKind, ResolveResult,
+  FileDerivation, DerivationInput, DerivationKind,
+  Job, JobInput, JobKind, JobStatus,
 } from './types.ts';
 import { GBrainError } from './types.ts';
 import * as db from './db.ts';
@@ -610,6 +614,425 @@ export class PostgresEngine implements BrainEngine {
       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
     `;
   }
+
+  // v0.5: Episodes
+  async recordEpisode(input: EpisodeInput): Promise<Episode> {
+    const sql = this.sql;
+    const occurredAt = input.occurred_at || new Date().toISOString();
+    const embeddingStr = input.embedding
+      ? '[' + Array.from(input.embedding).join(',') + ']'
+      : null;
+    const metadata = JSON.stringify(input.metadata || {});
+
+    const rows = embeddingStr
+      ? await sql.unsafe(
+          `INSERT INTO episodes (kind, actor, occurred_at, content, metadata, source_ref, embedding)
+           VALUES ($1, $2, $3::timestamptz, $4, $5::jsonb, $6, $7::vector)
+           RETURNING id, kind, actor, occurred_at, content, metadata, source_ref, created_at`,
+          [input.kind, input.actor, occurredAt, input.content, metadata, input.source_ref || null, embeddingStr],
+        )
+      : await sql.unsafe(
+          `INSERT INTO episodes (kind, actor, occurred_at, content, metadata, source_ref)
+           VALUES ($1, $2, $3::timestamptz, $4, $5::jsonb, $6)
+           RETURNING id, kind, actor, occurred_at, content, metadata, source_ref, created_at`,
+          [input.kind, input.actor, occurredAt, input.content, metadata, input.source_ref || null],
+        );
+
+    const id = Number(rows[0].id);
+    if (input.related_slugs && input.related_slugs.length > 0) {
+      await this.attachEpisodeToPages(id, input.related_slugs);
+    }
+
+    return rowToEpisode({ ...rows[0], related_slugs: input.related_slugs || [] });
+  }
+
+  async getEpisode(id: number): Promise<Episode | null> {
+    const sql = this.sql;
+    const rows = await sql`
+      SELECT e.id, e.kind, e.actor, e.occurred_at, e.content, e.metadata, e.source_ref, e.created_at,
+        coalesce(
+          (SELECT array_agg(p.slug ORDER BY p.slug)
+           FROM episode_pages ep JOIN pages p ON p.id = ep.page_id
+           WHERE ep.episode_id = e.id),
+          ARRAY[]::text[]
+        ) as related_slugs
+      FROM episodes e WHERE e.id = ${id}
+    `;
+    if (rows.length === 0) return null;
+    return rowToEpisode(rows[0]);
+  }
+
+  async recall(opts: RecallOpts): Promise<Episode[]> {
+    const sql = this.sql;
+    const limit = opts.limit || 20;
+
+    // Build dynamic WHERE clauses + ORDER BY
+    const where: string[] = [];
+    const params: unknown[] = [];
+    let p = 1;
+
+    if (opts.kind) {
+      where.push(`e.kind = $${p++}`);
+      params.push(opts.kind);
+    }
+    if (opts.actor) {
+      where.push(`e.actor = $${p++}`);
+      params.push(opts.actor);
+    }
+    if (opts.after) {
+      where.push(`e.occurred_at >= $${p++}::timestamptz`);
+      params.push(opts.after);
+    }
+    if (opts.before) {
+      where.push(`e.occurred_at <= $${p++}::timestamptz`);
+      params.push(opts.before);
+    }
+    if (opts.related_slug) {
+      where.push(`EXISTS (SELECT 1 FROM episode_pages ep JOIN pages pg ON pg.id = ep.page_id WHERE ep.episode_id = e.id AND pg.slug = $${p++})`);
+      params.push(opts.related_slug);
+    }
+
+    let orderBy = 'ORDER BY e.occurred_at DESC';
+    let scoreSelect = '';
+    if (opts.embedding) {
+      const vecStr = '[' + Array.from(opts.embedding).join(',') + ']';
+      where.push(`e.embedding IS NOT NULL`);
+      scoreSelect = `, 1 - (e.embedding <=> $${p}::vector) AS score`;
+      orderBy = `ORDER BY e.embedding <=> $${p}::vector`;
+      params.push(vecStr);
+      p++;
+    } else if (opts.query) {
+      // Simple ILIKE fallback when no embedding provided
+      where.push(`e.content ILIKE $${p++}`);
+      params.push(`%${opts.query}%`);
+    }
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const sqlStr = `
+      SELECT e.id, e.kind, e.actor, e.occurred_at, e.content, e.metadata, e.source_ref, e.created_at${scoreSelect},
+        coalesce(
+          (SELECT array_agg(p2.slug ORDER BY p2.slug)
+           FROM episode_pages ep JOIN pages p2 ON p2.id = ep.page_id
+           WHERE ep.episode_id = e.id),
+          ARRAY[]::text[]
+        ) as related_slugs
+      FROM episodes e
+      ${whereSql}
+      ${orderBy}
+      LIMIT ${limit}
+    `;
+
+    const rows = await sql.unsafe(sqlStr, params);
+    return rows.map(rowToEpisode);
+  }
+
+  async attachEpisodeToPages(episodeId: number, slugs: string[]): Promise<void> {
+    if (slugs.length === 0) return;
+    const sql = this.sql;
+    await sql`
+      INSERT INTO episode_pages (episode_id, page_id)
+      SELECT ${episodeId}, id FROM pages WHERE slug = ANY(${sql.array(slugs)})
+      ON CONFLICT DO NOTHING
+    `;
+  }
+
+  async getEpisodesForPage(slug: string, limit: number = 50): Promise<Episode[]> {
+    const sql = this.sql;
+    const rows = await sql`
+      SELECT e.id, e.kind, e.actor, e.occurred_at, e.content, e.metadata, e.source_ref, e.created_at,
+        (SELECT array_agg(p2.slug ORDER BY p2.slug)
+         FROM episode_pages ep2 JOIN pages p2 ON p2.id = ep2.page_id
+         WHERE ep2.episode_id = e.id) as related_slugs
+      FROM episodes e
+      JOIN episode_pages ep ON ep.episode_id = e.id
+      JOIN pages p ON p.id = ep.page_id
+      WHERE p.slug = ${slug}
+      ORDER BY e.occurred_at DESC
+      LIMIT ${limit}
+    `;
+    return rows.map(rowToEpisode);
+  }
+
+  // v0.5: Aliases
+  async addAlias(slug: string, input: AliasInput): Promise<void> {
+    const sql = this.sql;
+    await sql`
+      INSERT INTO entity_aliases (page_id, alias, alias_kind, source, confidence)
+      SELECT id, ${input.alias}, ${input.alias_kind || 'name'}, ${input.source || null}, ${input.confidence ?? 1.0}
+      FROM pages WHERE slug = ${slug}
+      ON CONFLICT (alias, alias_kind) DO UPDATE SET
+        page_id = EXCLUDED.page_id,
+        source = EXCLUDED.source,
+        confidence = EXCLUDED.confidence
+    `;
+  }
+
+  async removeAlias(alias: string, aliasKind?: string): Promise<void> {
+    const sql = this.sql;
+    if (aliasKind) {
+      await sql`DELETE FROM entity_aliases WHERE alias = ${alias} AND alias_kind = ${aliasKind}`;
+    } else {
+      await sql`DELETE FROM entity_aliases WHERE alias = ${alias}`;
+    }
+  }
+
+  async getAliases(slug: string): Promise<EntityAlias[]> {
+    const sql = this.sql;
+    const rows = await sql`
+      SELECT a.id, a.page_id, a.alias, a.alias_kind, a.source, a.confidence
+      FROM entity_aliases a
+      JOIN pages p ON p.id = a.page_id
+      WHERE p.slug = ${slug}
+      ORDER BY a.alias_kind, a.alias
+    `;
+    return rows as unknown as EntityAlias[];
+  }
+
+  async resolveEntity(query: string, kind?: string): Promise<ResolveResult> {
+    const sql = this.sql;
+
+    // 1. Exact slug match
+    const slugMatch = await sql`SELECT slug FROM pages WHERE slug = ${query}`;
+    if (slugMatch.length > 0) {
+      return { slug: slugMatch[0].slug as string, match: 'exact', candidates: [] };
+    }
+
+    // 2. Exact alias match (any kind, or filtered by kind if provided)
+    const aliasRows = kind
+      ? await sql`
+          SELECT p.slug, a.alias, a.alias_kind, a.confidence
+          FROM entity_aliases a JOIN pages p ON p.id = a.page_id
+          WHERE a.alias = ${query} AND a.alias_kind = ${kind}
+          ORDER BY a.confidence DESC LIMIT 5
+        `
+      : await sql`
+          SELECT p.slug, a.alias, a.alias_kind, a.confidence
+          FROM entity_aliases a JOIN pages p ON p.id = a.page_id
+          WHERE a.alias = ${query}
+          ORDER BY a.confidence DESC LIMIT 5
+        `;
+    if (aliasRows.length === 1) {
+      return { slug: aliasRows[0].slug as string, match: 'alias', candidates: [] };
+    }
+    if (aliasRows.length > 1) {
+      return {
+        slug: null,
+        match: 'alias',
+        candidates: aliasRows.map((r: any) => ({
+          slug: r.slug, alias: r.alias, alias_kind: r.alias_kind, confidence: Number(r.confidence),
+        })),
+      };
+    }
+
+    // 3. Fuzzy alias match via pg_trgm
+    const fuzzyRows = await sql`
+      SELECT p.slug, a.alias, a.alias_kind, a.confidence,
+             similarity(a.alias, ${query}) as sim
+      FROM entity_aliases a JOIN pages p ON p.id = a.page_id
+      WHERE a.alias % ${query}
+      ORDER BY sim DESC LIMIT 5
+    `;
+    if (fuzzyRows.length > 0) {
+      return {
+        slug: null,
+        match: 'fuzzy',
+        candidates: fuzzyRows.map((r: any) => ({
+          slug: r.slug, alias: r.alias, alias_kind: r.alias_kind, confidence: Number(r.sim),
+        })),
+      };
+    }
+
+    // 4. Fall back to title-based slug resolution
+    const titleSlugs = await this.resolveSlugs(query);
+    if (titleSlugs.length === 1) {
+      return { slug: titleSlugs[0], match: 'fuzzy', candidates: [] };
+    }
+    if (titleSlugs.length > 1) {
+      return {
+        slug: null,
+        match: 'fuzzy',
+        candidates: titleSlugs.map(s => ({ slug: s, alias: s, alias_kind: 'name' as AliasKind, confidence: 0 })),
+      };
+    }
+
+    return { slug: null, match: 'none', candidates: [] };
+  }
+
+  async mergePages(sourceSlug: string, targetSlug: string): Promise<{ moved: { chunks: number; links: number; tags: number; episodes: number; aliases: number; timeline: number; raw_data: number; files: number; versions: number } }> {
+    if (sourceSlug === targetSlug) {
+      throw new Error('Cannot merge a page into itself');
+    }
+
+    return this.transaction(async (tx) => {
+      const eng = tx as PostgresEngine;
+      const conn = eng.sql;
+
+      const src = await conn`SELECT id, title FROM pages WHERE slug = ${sourceSlug}`;
+      const tgt = await conn`SELECT id FROM pages WHERE slug = ${targetSlug}`;
+      if (src.length === 0) throw new Error(`Source page not found: ${sourceSlug}`);
+      if (tgt.length === 0) throw new Error(`Target page not found: ${targetSlug}`);
+      const srcId = src[0].id as number;
+      const tgtId = tgt[0].id as number;
+
+      // Move chunks (re-index after target's existing chunks)
+      const tgtMaxIdx = await conn`SELECT coalesce(max(chunk_index), -1) as m FROM content_chunks WHERE page_id = ${tgtId}`;
+      const offset = (tgtMaxIdx[0].m as number) + 1;
+      const movedChunks = await conn`
+        UPDATE content_chunks SET page_id = ${tgtId}, chunk_index = chunk_index + ${offset}
+        WHERE page_id = ${srcId}
+        RETURNING id
+      `;
+
+      // Move tags (skip duplicates)
+      const movedTags = await conn`
+        INSERT INTO tags (page_id, tag)
+        SELECT ${tgtId}, tag FROM tags WHERE page_id = ${srcId}
+        ON CONFLICT (page_id, tag) DO NOTHING
+        RETURNING id
+      `;
+      await conn`DELETE FROM tags WHERE page_id = ${srcId}`;
+
+      // Re-point links (drop self-referential after move)
+      const movedLinks = await conn`
+        UPDATE links SET from_page_id = ${tgtId}
+        WHERE from_page_id = ${srcId} AND to_page_id != ${tgtId}
+        RETURNING id
+      `;
+      await conn`UPDATE links SET to_page_id = ${tgtId} WHERE to_page_id = ${srcId} AND from_page_id != ${tgtId}`;
+      await conn`DELETE FROM links WHERE from_page_id = ${srcId} OR to_page_id = ${srcId}`;
+
+      // Move episode_pages
+      const movedEpisodes = await conn`
+        INSERT INTO episode_pages (episode_id, page_id)
+        SELECT episode_id, ${tgtId} FROM episode_pages WHERE page_id = ${srcId}
+        ON CONFLICT DO NOTHING
+        RETURNING episode_id
+      `;
+      await conn`DELETE FROM episode_pages WHERE page_id = ${srcId}`;
+
+      // Move timeline entries
+      const movedTimeline = await conn`
+        UPDATE timeline_entries SET page_id = ${tgtId} WHERE page_id = ${srcId} RETURNING id
+      `;
+
+      // Move raw_data (skip duplicates by source)
+      const movedRaw = await conn`
+        INSERT INTO raw_data (page_id, source, data, fetched_at)
+        SELECT ${tgtId}, source, data, fetched_at FROM raw_data WHERE page_id = ${srcId}
+        ON CONFLICT (page_id, source) DO NOTHING
+        RETURNING id
+      `;
+      await conn`DELETE FROM raw_data WHERE page_id = ${srcId}`;
+
+      // Move files (page_slug FK with ON UPDATE CASCADE)
+      const movedFiles = await conn`UPDATE files SET page_slug = ${targetSlug} WHERE page_slug = ${sourceSlug} RETURNING id`;
+
+      // Move page_versions
+      const movedVersions = await conn`UPDATE page_versions SET page_id = ${tgtId} WHERE page_id = ${srcId} RETURNING id`;
+
+      // Record source slug + title as alias of target so future lookups resolve
+      const movedAliases = await conn`
+        INSERT INTO entity_aliases (page_id, alias, alias_kind, source, confidence)
+        VALUES
+          (${tgtId}, ${sourceSlug}, 'external_id', 'merge', 1.0),
+          (${tgtId}, ${src[0].title}, 'name', 'merge', 0.9)
+        ON CONFLICT (alias, alias_kind) DO UPDATE SET page_id = EXCLUDED.page_id
+        RETURNING id
+      `;
+      // Re-point any aliases pointing at source
+      await conn`UPDATE entity_aliases SET page_id = ${tgtId} WHERE page_id = ${srcId}`;
+
+      // Finally delete source page
+      await conn`DELETE FROM pages WHERE id = ${srcId}`;
+      await conn`UPDATE pages SET updated_at = now() WHERE id = ${tgtId}`;
+
+      return {
+        moved: {
+          chunks: movedChunks.length,
+          links: movedLinks.length,
+          tags: movedTags.length,
+          episodes: movedEpisodes.length,
+          aliases: movedAliases.length,
+          timeline: movedTimeline.length,
+          raw_data: movedRaw.length,
+          files: movedFiles.length,
+          versions: movedVersions.length,
+        },
+      };
+    });
+  }
+
+  // v0.5: File derivations
+  async addFileDerivation(fileId: number, input: DerivationInput): Promise<FileDerivation> {
+    const sql = this.sql;
+    const rows = await sql`
+      INSERT INTO file_derivations (file_id, kind, model, content, metadata)
+      VALUES (${fileId}, ${input.kind}, ${input.model}, ${input.content}, ${JSON.stringify(input.metadata || {})}::jsonb)
+      ON CONFLICT (file_id, kind, model) DO UPDATE SET
+        content = EXCLUDED.content,
+        metadata = EXCLUDED.metadata,
+        created_at = now()
+      RETURNING id, file_id, kind, model, content, metadata, created_at
+    `;
+    return rowToDerivation(rows[0]);
+  }
+
+  async getFileDerivations(fileId: number): Promise<FileDerivation[]> {
+    const sql = this.sql;
+    const rows = await sql`
+      SELECT id, file_id, kind, model, content, metadata, created_at
+      FROM file_derivations WHERE file_id = ${fileId}
+      ORDER BY created_at DESC
+    `;
+    return rows.map(rowToDerivation);
+  }
+
+  // v0.5: Jobs
+  async enqueueJob(input: JobInput): Promise<Job> {
+    const sql = this.sql;
+    const scheduled = input.scheduled_at || new Date().toISOString();
+    const rows = await sql`
+      INSERT INTO jobs (kind, payload, scheduled_at)
+      VALUES (${input.kind}, ${JSON.stringify(input.payload || {})}::jsonb, ${scheduled}::timestamptz)
+      RETURNING *
+    `;
+    return rowToJob(rows[0]);
+  }
+
+  async getJob(id: number): Promise<Job | null> {
+    const sql = this.sql;
+    const rows = await sql`SELECT * FROM jobs WHERE id = ${id}`;
+    return rows.length > 0 ? rowToJob(rows[0]) : null;
+  }
+
+  async listJobs(opts?: { status?: JobStatus; kind?: JobKind; limit?: number }): Promise<Job[]> {
+    const sql = this.sql;
+    const limit = opts?.limit || 50;
+    let rows;
+    if (opts?.status && opts?.kind) {
+      rows = await sql`SELECT * FROM jobs WHERE status = ${opts.status} AND kind = ${opts.kind} ORDER BY scheduled_at DESC LIMIT ${limit}`;
+    } else if (opts?.status) {
+      rows = await sql`SELECT * FROM jobs WHERE status = ${opts.status} ORDER BY scheduled_at DESC LIMIT ${limit}`;
+    } else if (opts?.kind) {
+      rows = await sql`SELECT * FROM jobs WHERE kind = ${opts.kind} ORDER BY scheduled_at DESC LIMIT ${limit}`;
+    } else {
+      rows = await sql`SELECT * FROM jobs ORDER BY scheduled_at DESC LIMIT ${limit}`;
+    }
+    return rows.map(rowToJob);
+  }
+
+  async updateJobStatus(id: number, status: JobStatus, opts?: { error?: string; result?: Record<string, unknown> }): Promise<void> {
+    const sql = this.sql;
+    const error = opts?.error || null;
+    const result = opts?.result ? JSON.stringify(opts.result) : null;
+    if (status === 'running') {
+      await sql`UPDATE jobs SET status = 'running', attempts = attempts + 1, started_at = now() WHERE id = ${id}`;
+    } else if (status === 'done' || status === 'failed') {
+      await sql`UPDATE jobs SET status = ${status}, finished_at = now(), error = ${error}, result = ${result}::jsonb WHERE id = ${id}`;
+    } else {
+      await sql`UPDATE jobs SET status = ${status} WHERE id = ${id}`;
+    }
+  }
 }
 
 // Helpers
@@ -664,5 +1087,47 @@ function rowToSearchResult(row: Record<string, unknown>): SearchResult {
     chunk_source: row.chunk_source as 'compiled_truth' | 'timeline',
     score: Number(row.score),
     stale: Boolean(row.stale),
+  };
+}
+
+function rowToEpisode(row: Record<string, unknown>): Episode {
+  return {
+    id: Number(row.id),
+    kind: row.kind as EpisodeKind,
+    actor: row.actor as string,
+    occurred_at: new Date(row.occurred_at as string),
+    content: row.content as string,
+    metadata: (typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata || {}) as Record<string, unknown>,
+    source_ref: (row.source_ref as string | null) ?? null,
+    related_slugs: Array.isArray(row.related_slugs) ? row.related_slugs as string[] : [],
+    created_at: new Date(row.created_at as string),
+  };
+}
+
+function rowToDerivation(row: Record<string, unknown>): FileDerivation {
+  return {
+    id: row.id as number,
+    file_id: row.file_id as number,
+    kind: row.kind as DerivationKind,
+    model: row.model as string,
+    content: row.content as string,
+    metadata: (typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata || {}) as Record<string, unknown>,
+    created_at: new Date(row.created_at as string),
+  };
+}
+
+function rowToJob(row: Record<string, unknown>): Job {
+  return {
+    id: Number(row.id),
+    kind: row.kind as JobKind,
+    payload: (typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload || {}) as Record<string, unknown>,
+    status: row.status as JobStatus,
+    attempts: row.attempts as number,
+    scheduled_at: new Date(row.scheduled_at as string),
+    started_at: row.started_at ? new Date(row.started_at as string) : null,
+    finished_at: row.finished_at ? new Date(row.finished_at as string) : null,
+    error: (row.error as string | null) ?? null,
+    result: row.result ? (typeof row.result === 'string' ? JSON.parse(row.result) : row.result) as Record<string, unknown> : null,
+    created_at: new Date(row.created_at as string),
   };
 }

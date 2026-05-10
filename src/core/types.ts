@@ -170,6 +170,112 @@ export interface EngineConfig {
   engine?: 'postgres' | 'sqlite';
 }
 
+// v0.5: Episodes — first-person memory
+export type EpisodeKind = 'observation' | 'decision' | 'message' | 'action';
+
+export interface Episode {
+  id: number;
+  kind: EpisodeKind;
+  actor: string;
+  occurred_at: Date;
+  content: string;
+  metadata: Record<string, unknown>;
+  source_ref: string | null;
+  related_slugs: string[];
+  created_at: Date;
+}
+
+export interface EpisodeInput {
+  kind: EpisodeKind;
+  actor: string;
+  content: string;
+  occurred_at?: string;
+  metadata?: Record<string, unknown>;
+  source_ref?: string;
+  related_slugs?: string[];
+  embedding?: Float32Array;
+}
+
+export interface RecallOpts {
+  query?: string;
+  embedding?: Float32Array;
+  related_slug?: string;
+  kind?: EpisodeKind;
+  actor?: string;
+  after?: string;
+  before?: string;
+  limit?: number;
+}
+
+// v0.5: Entity aliases
+export type AliasKind = 'name' | 'email' | 'handle' | 'url' | 'external_id';
+
+export interface EntityAlias {
+  id: number;
+  page_id: number;
+  alias: string;
+  alias_kind: AliasKind;
+  source: string | null;
+  confidence: number;
+}
+
+export interface AliasInput {
+  alias: string;
+  alias_kind?: AliasKind;
+  source?: string;
+  confidence?: number;
+}
+
+export interface ResolveResult {
+  slug: string | null;
+  match: 'exact' | 'alias' | 'fuzzy' | 'none';
+  candidates: Array<{ slug: string; alias: string; alias_kind: AliasKind; confidence: number }>;
+}
+
+// v0.5: File derivations
+export type DerivationKind = 'ocr' | 'transcript' | 'caption' | 'layout' | 'summary';
+
+export interface FileDerivation {
+  id: number;
+  file_id: number;
+  kind: DerivationKind;
+  model: string;
+  content: string;
+  metadata: Record<string, unknown>;
+  created_at: Date;
+}
+
+export interface DerivationInput {
+  kind: DerivationKind;
+  model: string;
+  content: string;
+  metadata?: Record<string, unknown>;
+}
+
+// v0.5: Background job queue
+export type JobKind = 'auto_tag' | 'summarize' | 'suggest_links' | 'derive_file';
+export type JobStatus = 'pending' | 'running' | 'done' | 'failed';
+
+export interface Job {
+  id: number;
+  kind: JobKind;
+  payload: Record<string, unknown>;
+  status: JobStatus;
+  attempts: number;
+  scheduled_at: Date;
+  started_at: Date | null;
+  finished_at: Date | null;
+  error: string | null;
+  result: Record<string, unknown> | null;
+  created_at: Date;
+}
+
+export interface JobInput {
+  kind: JobKind;
+  payload?: Record<string, unknown>;
+  scheduled_at?: string;
+}
+
 // Errors
 export class GBrainError extends Error {
   constructor(

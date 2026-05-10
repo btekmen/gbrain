@@ -164,6 +164,98 @@ CREATE INDEX IF NOT EXISTS idx_files_page ON files(page_slug);
 CREATE INDEX IF NOT EXISTS idx_files_hash ON files(content_hash);
 
 -- ============================================================
+-- v0.5: episodes — first-person memory (separate from page-scoped
+-- timeline_entries, which describe facts about the world)
+-- ============================================================
+CREATE TABLE IF NOT EXISTS episodes (
+  id           BIGSERIAL PRIMARY KEY,
+  kind         TEXT NOT NULL,
+  actor        TEXT NOT NULL,
+  occurred_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  content      TEXT NOT NULL,
+  embedding    vector(1536),
+  metadata     JSONB NOT NULL DEFAULT '{}',
+  source_ref   TEXT,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_episodes_time ON episodes(occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_episodes_kind ON episodes(kind);
+CREATE INDEX IF NOT EXISTS idx_episodes_actor ON episodes(actor);
+CREATE INDEX IF NOT EXISTS idx_episodes_embedding ON episodes USING hnsw (embedding vector_cosine_ops);
+
+CREATE TABLE IF NOT EXISTS episode_pages (
+  episode_id BIGINT NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  page_id    INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+  PRIMARY KEY (episode_id, page_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_episode_pages_page ON episode_pages(page_id);
+
+-- ============================================================
+-- v0.5: entity_aliases — multiple names/handles/emails point at
+-- one canonical page. Used by resolve_entity.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS entity_aliases (
+  id          SERIAL PRIMARY KEY,
+  page_id     INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+  alias       TEXT NOT NULL,
+  alias_kind  TEXT NOT NULL DEFAULT 'name',
+  source      TEXT,
+  confidence  REAL NOT NULL DEFAULT 1.0,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE(alias, alias_kind)
+);
+
+CREATE INDEX IF NOT EXISTS idx_aliases_page ON entity_aliases(page_id);
+CREATE INDEX IF NOT EXISTS idx_aliases_alias_trgm ON entity_aliases USING GIN(alias gin_trgm_ops);
+
+-- ============================================================
+-- v0.5: file_derivations — extracted text/transcripts/captions from files.
+-- Multiple derivations per file (one per kind+model).
+-- ============================================================
+CREATE TABLE IF NOT EXISTS file_derivations (
+  id          SERIAL PRIMARY KEY,
+  file_id     INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  kind        TEXT NOT NULL,
+  model       TEXT NOT NULL,
+  content     TEXT NOT NULL,
+  metadata    JSONB NOT NULL DEFAULT '{}',
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE(file_id, kind, model)
+);
+
+CREATE INDEX IF NOT EXISTS idx_derivations_file ON file_derivations(file_id);
+
+-- ============================================================
+-- v0.5: jobs — autonomy queue for background tasks
+-- (auto_tag, summarize, suggest_links, derive_file).
+-- 0.5.0 ships the table; the runner ships in 0.5.3.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS jobs (
+  id           BIGSERIAL PRIMARY KEY,
+  kind         TEXT NOT NULL,
+  payload      JSONB NOT NULL DEFAULT '{}',
+  status       TEXT NOT NULL DEFAULT 'pending',
+  attempts     INTEGER NOT NULL DEFAULT 0,
+  scheduled_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  started_at   TIMESTAMPTZ,
+  finished_at  TIMESTAMPTZ,
+  error        TEXT,
+  result       JSONB,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_pending ON jobs(scheduled_at) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_jobs_kind ON jobs(kind);
+
+-- ============================================================
+-- v0.5: chunk provenance — which raw source produced each chunk.
+-- Enables citations in retrieval output.
+-- ============================================================
+ALTER TABLE content_chunks ADD COLUMN IF NOT EXISTS provenance JSONB NOT NULL DEFAULT '{}';
+
+-- ============================================================
 -- Trigger-based search_vector (spans pages + timeline_entries)
 -- ============================================================
 ALTER TABLE pages ADD COLUMN IF NOT EXISTS search_vector tsvector;
@@ -239,6 +331,11 @@ BEGIN
     ALTER TABLE ingest_log ENABLE ROW LEVEL SECURITY;
     ALTER TABLE config ENABLE ROW LEVEL SECURITY;
     ALTER TABLE files ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE episodes ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE episode_pages ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE entity_aliases ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE file_derivations ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;
     RAISE NOTICE 'RLS enabled on all tables (role % has BYPASSRLS)', current_user;
   ELSE
     RAISE WARNING 'Skipping RLS: role % does not have BYPASSRLS privilege. Run as postgres role to enable.', current_user;

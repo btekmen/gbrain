@@ -9,6 +9,10 @@ import type {
   BrainStats, BrainHealth,
   IngestLogEntry, IngestLogInput,
   EngineConfig,
+  Episode, EpisodeInput, RecallOpts,
+  EntityAlias, AliasInput, ResolveResult,
+  FileDerivation, DerivationInput,
+  Job, JobInput, JobStatus, JobKind,
 } from './types.ts';
 
 export interface BrainEngine {
@@ -74,4 +78,28 @@ export interface BrainEngine {
   // Config
   getConfig(key: string): Promise<string | null>;
   setConfig(key: string, value: string): Promise<void>;
+
+  // v0.5: Episodes — first-person memory
+  recordEpisode(input: EpisodeInput): Promise<Episode>;
+  getEpisode(id: number): Promise<Episode | null>;
+  recall(opts: RecallOpts): Promise<Episode[]>;
+  attachEpisodeToPages(episodeId: number, slugs: string[]): Promise<void>;
+  getEpisodesForPage(slug: string, limit?: number): Promise<Episode[]>;
+
+  // v0.5: Entity aliases
+  addAlias(slug: string, input: AliasInput): Promise<void>;
+  removeAlias(alias: string, aliasKind?: string): Promise<void>;
+  getAliases(slug: string): Promise<EntityAlias[]>;
+  resolveEntity(query: string, kind?: string): Promise<ResolveResult>;
+  mergePages(sourceSlug: string, targetSlug: string): Promise<{ moved: { chunks: number; links: number; tags: number; episodes: number; aliases: number; timeline: number; raw_data: number; files: number; versions: number } }>;
+
+  // v0.5: File derivations
+  addFileDerivation(fileId: number, input: DerivationInput): Promise<FileDerivation>;
+  getFileDerivations(fileId: number): Promise<FileDerivation[]>;
+
+  // v0.5: Job queue
+  enqueueJob(input: JobInput): Promise<Job>;
+  getJob(id: number): Promise<Job | null>;
+  listJobs(opts?: { status?: JobStatus; kind?: JobKind; limit?: number }): Promise<Job[]>;
+  updateJobStatus(id: number, status: JobStatus, opts?: { error?: string; result?: Record<string, unknown> }): Promise<void>;
 }
