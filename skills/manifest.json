@@ -1,7 +1,7 @@
 {
   "name": "gbrain",
-  "version": "0.4.0",
-  "description": "Personal knowledge brain with hybrid RAG search",
+  "version": "0.5.0",
+  "description": "Personal knowledge brain with hybrid RAG search and episodic memory",
   "skills": [
     {
       "name": "ingest",
@@ -37,6 +37,11 @@
       "name": "setup",
       "path": "setup/SKILL.md",
       "description": "Set up GBrain: auto-provision Supabase, AGENTS.md injection, first import"
+    },
+    {
+      "name": "remember",
+      "path": "remember/SKILL.md",
+      "description": "Record and recall episodic memory (first-person events, decisions, observations) and resolve entity identity across sources"
     }
   ],
   "dependencies": {

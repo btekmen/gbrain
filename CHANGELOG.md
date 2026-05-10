@@ -2,6 +2,46 @@
 
 All notable changes to GBrain will be documented in this file.
 
+## [0.5.0] - 2026-05-10
+
+### Added — second-brain foundations (Phase 0.5.0 of the next-gen plan in `docs/NEXTGEN.md`)
+
+- **Episodic memory.** First-person events the agent or user should remember,
+  separate from page-scoped `timeline_entries`. New `episodes` table with kind
+  (`observation` | `decision` | `message` | `action`), actor, occurred_at,
+  content, embedding, and many-to-many `episode_pages` linkage to entities.
+  Embedded by default for vector recall.
+- **Operations:** `record_episode`, `recall`, `get_episode`, `get_episodes_for_page`.
+  CLI: `gbrain remember`, `gbrain recall`.
+- **Entity resolution.** `entity_aliases` table maps multiple names/emails/handles
+  to one canonical page. `resolve_entity` checks slug → exact alias → fuzzy
+  alias → fuzzy title in order, returning match type and candidates.
+- **Operations:** `add_alias`, `remove_alias`, `get_aliases`, `resolve_entity`.
+  CLI: `gbrain alias`, `gbrain resolve`.
+- **Page merging.** `merge_pages` collapses two pages into one transactionally —
+  moves chunks, links, tags, episodes, raw_data, files, versions; records the
+  source slug + title as aliases of the target. CLI: `gbrain merge`.
+- **File derivations.** `file_derivations` table for extracted text/transcripts/
+  captions/layout/summaries from binary files. One file may have multiple
+  derivations (one per kind+model). Operations: `add_file_derivation`,
+  `get_file_derivations`. Used by 0.5.1+ multimodal ingestion.
+- **Background jobs queue.** `jobs` table for autonomy tasks (`auto_tag`,
+  `summarize`, `suggest_links`, `derive_file`). 0.5.0 ships the table and
+  enqueue/list/get operations; the runner ships in 0.5.3.
+- **Chunk provenance.** New `provenance` JSONB column on `content_chunks` for
+  citation support (which raw source produced each chunk).
+- **`skills/remember/`** — when to record episodes vs. update pages, recall
+  patterns, identity resolution workflow, page merging guidance.
+- **`docs/NEXTGEN.md`** — full next-generation architecture proposal covering
+  multimodal, autonomy, and memory pillars across 0.5.0 → 0.5.4.
+
+### Changed
+
+- Plugin manifest version bumped to 0.5.0; `skills/remember` added to skill list.
+- Skills manifest version bumped to 0.5.0.
+- E2E test helpers truncate the new tables (episodes, episode_pages,
+  entity_aliases, file_derivations, jobs) between runs.
+
 ## [0.4.1] - 2026-04-09
 
 ### Added
